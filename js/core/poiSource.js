@@ -197,26 +197,46 @@
    *
    * 用**经验增量**换算：战果 = Δexp / 50000 * 35（与 poi 插件一致）。
    *
-   * ── 差分口径（实测反推，勿凭直觉改）──────────────────────
-   * exphis 每 12 小时一个采样：偶数号 = 当日 18:00 收尾值，奇数号 = 次日 06:00 起点值。
-   * 实测大量奇数号与前一偶数号**完全相同**（no=15/19/23/25/27/37 的 delta 为 0），
-   * 即「过夜无变化」，所以奇数号不含新增量。
+   * ── 采样模型（以插件源码为准，勿凭直觉改）──────────────────
+   * `exphis[no]` 存的是「**进入桶 no 那一刻**」的提督经验
+   * （poi-plugin-senka-tracker 的 lib/senka.es `senkaOfDay` 与 index.es 的
+   *  componentWillReceiveProps 都是这么写的），不是「该桶结束时的值」。
+   * 桶 2d−2 / 2d−1 属于第 d 日，故相邻两个偶数桶之差正好覆盖一整天：
    *
-   * 真正代表「第 day 日新增经验」的是**相邻两个偶数号之差**：
-   *     第 day 日 = exphis[2*day] − exphis[2*(day−1)]
-   * （day=1 时基准为 0，即从 0 起算为 1 日累计。）
+   *     第 d 日 = exphis[2d] − exphis[2(d−1)]
+   *              = 「日 d 开头 → 日 d+1 开头」（JST 02:00 为界）
+   *
+   * ⚠️ 第 1 日的基准是 **exphis[0]**（月初基线），不是字面 0 —— 经验是**绝对累计值**
+   *    （实测 7 千多万），从 0 起算会得到荒谬的巨大值。
+   * ⚠️ 曾经写错过：用 (2(d−1), 2(d−1)+1) 配对，得到 217.88，只有真值的 1/5。
    *
    * ✅ 双重验证（本机 2026-09 数据）：
    *     · 1~21 日累计 = 1156.77
    *     · 与 myhis 同日有数据的日子逐日吻合（day2: 73.2 vs 73；day3: 12.8 vs 13）
    *     · mysenka(2317) − 1156.77 = 1160 ≈ EO(700) + 任务/排名衰减
    *
-   * ⚠️ 曾经写错过：用 (2(d−1), 2(d−1)+1) 配对，得到 217.88，只有真值的 1/5。
+   * ── 缺采样：沿用更早的采样，绝不整天作废（2026-12-03 修）──────────
+   * poi 只在开着的时刻写桶，玩家不玩 / poi 没开的那半天**没有键**。实测 2026-12-03
+   * 的存档 `exphis = {0:…, 1:…, 3:…, 4:…, 5:…}`（缺 2）—— 旧实现要求两端键
+   * **都存在**，于是整个月的建议值全空（用户报的 bug）。现在边界取值分两步：
+   *   ① 该键有采样 → 用它；
+   *   ② 没有 → **沿用最近一个更早的采样**。
+   * 这既不编造斜率、也不中断后面的日子：缺失时段的增量整体落到「下一个有采样的日子」
+   * 上，全天求和仍等于「末点 − 首点」。
+   *
+   * ── 只产出「已经结束」的日子 ───────────────────────────
+   * 当天的结束边界被某个采样越过（存在 no ≥ 2d 的采样）才产出。否则这一天还在进行中
+   * （exphis[2d] 要到次日 02:00 JST 才写），拿半个上午的值当「当日战果」
+   * 会让用户把偏小的数字记进档。
+   *
+   * ⚠️ 上界 `maxNo = unitCeiling(天数)` 决定最多只能算到第 `floor(maxNo/2)` 日 ⇒
+   *    **每月最后一天永远算不出来**：它的结束边界是下月 1 日的桶 0，不在本月文件里。
+   *    （记录页的那一天只能手填。）
    *
    * @param {object} exphis {dateNo: exp}
-   * @param {object} [tmp] {no, exp} 未落库的当前采样（可选）
+   * @param {object} [tmp] {no, exp} 未落库的当前采样（可选；同号时以存档值为准）
    * @param {number} maxNo 上界（含），通常 = unitCeiling(daysInMonth)
-   * @returns {Object<number, number>} {day: 战果}，只含两端都有数据的日
+   * @returns {Object<number, number>} {day: 战果}，只含已结束且能定位边界的日
    */
   function senkaOfDay(exphis, tmp, maxNo) {
     const out = {};
@@ -224,19 +244,44 @@
     const cur = isObj(tmp) ? tmp : null;
     const limit = Math.max(0, Math.floor(num(maxNo, 0)));
 
-    function expAt(no) {
-      if (cur && num(cur.no, -1) === no) return num(cur.exp, 0);
-      return (no in his) ? num(his[no], 0) : null;
+    // 参与运算的采样号（上界外的一律忽略）。tmp 是「当前桶的实时值」，
+    // 只在存档里没有同号采样时补进来：它是桶内的中间值，不能顶替边界值。
+    const curNo = cur ? num(cur.no, -1) : -1;
+    const keys = numericKeys(his).filter(function (n) { return n <= limit; });
+    if (curNo >= 0 && curNo <= limit && keys.indexOf(curNo) < 0) {
+      keys.push(curNo);
+      keys.sort(function (a, b) { return a - b; });
+    }
+    if (!keys.length) return out;
+
+    function sampleAt(no) {
+      if (no in his) return num(his[no], 0);
+      if (curNo === no) return num(cur.exp, 0);
+      return null;
     }
 
-    // 第 day 日需要 no=2*day 这一采样，故要求 2*day <= limit。
+    /** 边界值：精确命中优先，缺采样时沿用最近一个更早的采样（缺采样不中断后续日子） */
+    function boundaryAt(no) {
+      const exact = sampleAt(no);
+      if (exact !== null) return exact;
+      let v = null;
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i] >= no) break;
+        v = sampleAt(keys[i]);
+      }
+      return v;   // null = 连更早的采样都没有（月初还没采到样）
+    }
+
+    // 第 day 日需要 no=2*day 这一边界，故要求 2*day <= limit。
     // （若只写 days = floor((limit+1)/2)，limit=1 时会误算 day1，而它读的 no=2 已越界。）
+    const lastNo = keys[keys.length - 1];
     const days = Math.floor(limit / 2);
     for (let day = 1; day <= days; day++) {
       const a = 2 * (day - 1);
       const b = 2 * day;
-      const va = expAt(a);
-      const vb = expAt(b);
+      if (lastNo < b) continue;              // 这一天还没结束（桶 2d 尚未写）
+      const va = boundaryAt(a);
+      const vb = boundaryAt(b);
       if (va === null || vb === null) continue;
       const d = vb - va;
       if (!isFinite(d) || d < 0) continue;   // 经验回退（换装/异常）不计
